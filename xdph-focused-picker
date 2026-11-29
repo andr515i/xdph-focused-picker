@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+# xdph-focused-picker: custom screen-share picker for xdg-desktop-portal-hyprland.
+#
+# Picks the focused window automatically, so Discord's "Toggle Go Live" keybind
+# streams whatever you're looking at with no popup. Falls back to the normal
+# picker when Discord itself is focused (you clicked Share by hand) or when the
+# focused window can't be matched.
+#
+# Set it as screencopy:custom_picker_binary in ~/.config/hypr/xdph.conf.
+#
+# XDPH protocol (verified on xdg-desktop-portal-hyprland 1.5.0):
+#   XDPH_WINDOW_SHARING_LIST = <handle>[HC>]<class>[HT>]<title>[HE>]<addr-decimal>[HA>]...
+#   stdout                   = [SELECTION]<flags>/window:<handle>   (flag r = allow restore token)
+
+# Window classes that count as "Discord is focused" -> show the normal picker.
+DISCORD_CLASSES=${XDPH_FOCUSED_PICKER_DISCORD_CLASSES:-'^(discord|discord-ptb|discord-canary|com\.discordapp\.discord(ptb|canary)?|vesktop|dev\.vencord\.vesktop|equibop|legcord|armcord|webcord)$'}
+
+LOG="${XDG_CACHE_HOME:-$HOME/.cache}/xdph-focused-picker.log"
+
+log() { printf '%s %s\n' "$(date +%T)" "$*" >>"$LOG" 2>/dev/null; }
+
+fallback() {
+    log "fallback: $1"
+    shift
+    local picker=${XDPH_FOCUSED_PICKER_FALLBACK:-}
+    if [[ -z $picker ]]; then
+        if command -v hyprland-preview-share-picker >/dev/null; then
+            picker=hyprland-preview-share-picker
+        else
+            picker=hyprland-share-picker
+        fi
+    fi
+    exec "$picker" "$@"
+}
+
+# Keep the log small.
+[[ -f $LOG ]] && (( $(wc -l <"$LOG") > 500 )) && tail -n 200 "$LOG" >"$LOG.tmp" && mv "$LOG.tmp" "$LOG"
+
+for dep in hyprctl jq; do
+    command -v "$dep" >/dev/null || fallback "missing dependency: $dep" "$@"
+done
+
+read -r active_addr active_class < <(hyprctl activewindow -j 2>/dev/null | jq -r '"\(.address // "") \(.class // "")"')
+log "request args=[$*] active=$active_addr class=$active_class"
+
+[[ $active_addr =~ ^0x[0-9a-fA-F]+$ ]] || fallback "no focused window" "$@"
+
+shopt -s nocasematch
+[[ $active_class =~ $DISCORD_CLASSES ]] && fallback "discord focused" "$@"
+shopt -u nocasematch
+
+active_dec=$(( 16#${active_addr#0x} ))
+list=${XDPH_WINDOW_SHARING_LIST:-}
+while [[ $list == *'[HA>]'* ]]; do
+    entry=${list%%'[HA>]'*}
+    list=${list#*'[HA>]'}
+    handle=${entry%%'[HC>]'*}
+    addr=${entry##*'[HE>]'}   # last field; titles may themselves contain "[HE>]"
+    if [[ $addr == "$active_dec" ]]; then
+        flags=""
+        [[ " $* " == *" --allow-token "* ]] && flags="r"
+        log "selected handle=$handle ($active_class)"
+        printf '[SELECTION]%s/window:%s\n' "$flags" "$handle"
+        exit 0
+    fi
+done
+
+fallback "focused window not in sharing list" "$@"
